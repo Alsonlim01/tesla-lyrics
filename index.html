@@ -255,7 +255,7 @@
 (() => {
   // Bumped on every change. The page checks for a newer copy and reloads itself between songs, so the
   // car never keeps running an old version in a tab that stays open for weeks.
-  const BUILD = '2026-11-24.1';
+  const BUILD = '2026-12-03.1';
   const SCOPES = 'user-read-currently-playing user-read-playback-state user-modify-playback-state';
   const REDIRECT = location.origin + location.pathname;
   const $ = id => document.getElementById(id);
@@ -577,7 +577,7 @@
       d.className = 'line';
       if (lineEls.length < 10) d.style.setProperty('--i', lineEls.length); // stagger for the entrance
       const s = document.createElement('span'); s.textContent = l.text || ' '; d.appendChild(s);
-      if (res.synced) d.onclick = () => seekTo(l.t);
+      if (res.synced) d.onclick = () => tapLine(l.t);
       box.appendChild(d); lineEls.push(d);
     }
     offset = (res.uncertain && aligned[state.trackId]) || 0;
@@ -1006,6 +1006,21 @@
     } catch (e) { /* keep the previous colours if the cover can't be read */ }
   }
 
+  // Timing fine-tune for the player in use (e.g. the car), remembered for every song.
+  const devTrim = JSON.parse(store.get('devtrim') || '{}');
+  const trimNow = () => (device && devTrim[device.id]) || 0;
+  // Tapping a line: if it's close to what's playing, that line is "being sung now", so nudge the
+  // timing for this player; further away, jump the song there.
+  function tapLine(t) {
+    const p = posNow() + offset + trimNow() + LEAD;
+    const shift = Math.ceil(t - p) + 20; // just past the line's start, so it lights straight away
+    if (Math.abs(shift) > 6000 || !device) return seekTo(t);
+    const trim = Math.max(-8000, Math.min(8000, trimNow() + shift));
+    devTrim[device.id] = trim; store.set('devtrim', JSON.stringify(devTrim));
+    activeIdx = -2; follow = true;
+    toast(trim ? 'Timing for this player set ' + (trim > 0 ? '+' : '−') + (Math.abs(trim) / 1000).toFixed(1) + ' s · tap the line being sung to fine-tune'
+      : 'Timing for this player back to normal');
+  }
   async function seekTo(ms) {
     state.progress = Math.max(0, ms - offset); state.at = performance.now(); follow = true;
     await command('/me/player/seek?position_ms=' + Math.round(state.progress), 'PUT');
@@ -1022,7 +1037,7 @@
     const away = !follow && !!lines;
     if (away !== shownFollow) { shownFollow = away; $('follow').classList.toggle('show', away); }
     if (lines && lines.length) {
-      const p = pos + offset + LEAD;
+      const p = pos + offset + trimNow() + LEAD;
       let i = -1;
       for (let k = 0; k < lines.length && lines[k].t <= p; k++) i = k;
       // A small clock correction can nudge the position just before the current line again:
@@ -1122,7 +1137,7 @@
   const LEAD = 150; // light each line a touch early: the pop animation takes a moment to read
   let bestRtt = Infinity, nothingCount = 0;
   const posNow = () => state.progress + (state.playing ? performance.now() - state.at : 0);
-  function syncClock(progressMs, playing, rtt, tDone) {
+  function syncClock(progressMs, playing, rtt, tDone, weight = 0.35) {
     bestRtt = Math.min(bestRtt * 1.02 + 5, rtt); // slowly forgets, so a better network is noticed
     const reported = progressMs + (playing ? rtt / 2 : 0);
     const now = performance.now();
@@ -1132,7 +1147,7 @@
     if (playing !== state.playing || Math.abs(drift) > 1500 || state.trackId === null) {
       state.progress = est; state.at = now; state.playing = playing;
     } else if (!slow && Math.abs(drift) > 40) {
-      state.progress = posNow() + drift * 0.35; state.at = now; // ease towards Spotify's clock
+      state.progress = posNow() + drift * weight; state.at = now; // ease towards Spotify's clock
     }
   }
   // A newer version of this page is online: switch to it at the next song change (or while idle).
@@ -1154,6 +1169,7 @@
 
   let pollTimer = null, polling = false, pollN = 0;
   let device = null, repeatOne = false, reportedId = null, stuck = 0, lastProgress = -1, stale = null;
+  let usualRepeats = 0, lastPollAt = 0; // how many polls this player usually repeats the same position
   // Show a song straight away (before Spotify confirms it), starting from the top.
   function moveTo(t, guardMs = 4000) {
     skipGuardUntil = performance.now() + guardMs;
@@ -1193,15 +1209,26 @@
           if (t.id !== state.trackId) {
             if (updateReady && state.trackId) { polling = false; return reloadForUpdate(); }
             state.progress = d.progress_ms + (d.is_playing ? (t1 - t0) / 2 : 0);
-            state.at = t1; state.playing = d.is_playing; stuck = 0; switchTrack(t);
+            state.at = t1; state.playing = d.is_playing; stuck = 0; lastProgress = d.progress_ms; lastPollAt = t1; switchTrack(t);
           } else {
-            syncClock(d.progress_ms, d.is_playing, t1 - t0, t1);
-            // The car's Spotify can be slow to tell Spotify it moved on. Two signs of that:
-            // the same position reported again and again while "playing", or a song that should have
-            // ended a few seconds ago. Then ask the queue what's really on, or move to the next song.
-            stuck = d.is_playing && d.progress_ms === lastProgress ? stuck + 1 : 0;
+            // Some players (the car's) only tell Spotify where they are every few seconds, and Spotify
+            // repeats that same number in between. A repeated number is old news: keep our own clock
+            // running instead of being pulled back to it. A new number was taken some time since the
+            // previous check, so allow for half that gap.
+            const repeat = d.is_playing && d.progress_ms === lastProgress;
+            if (!repeat) {
+              if (stuck) usualRepeats = Math.max(stuck, usualRepeats * 0.8);
+              const age = usualRepeats >= 1 && lastPollAt ? (t1 - lastPollAt) / 2 : 0;
+              // Players that report now and then give few readings, so take more of each one.
+              syncClock(d.progress_ms + age, d.is_playing, t1 - t0, t1, usualRepeats >= 1 ? 0.75 : 0.35);
+            }
+            lastPollAt = t1;
+            // The car's Spotify can also be slow to say it moved on to another song. Two signs of that:
+            // the same position for longer than this player usually goes quiet, or a song that should
+            // have ended a few seconds ago. Then ask the queue what's really on, or move to the next song.
+            stuck = repeat ? stuck + 1 : 0;
             lastProgress = d.progress_ms;
-            if (stuck >= 3) { stuck = 0; checkQueue(t.id, d.progress_ms); }
+            if (stuck >= Math.round(usualRepeats) + 3) { stuck = 0; checkQueue(t.id, d.progress_ms); }
             else if (d.is_playing && !repeatOne && upNext && d.progress_ms > t.duration_ms - 1000 && posNow() > t.duration_ms + 2500) {
               stale = { id: t.id, progress: d.progress_ms }; moveTo(upNext);
             }
