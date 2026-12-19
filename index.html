@@ -255,7 +255,7 @@
 (() => {
   // Bumped on every change. The page checks for a newer copy and reloads itself between songs, so the
   // car never keeps running an old version in a tab that stays open for weeks.
-  const BUILD = '2026-12-03.1';
+  const BUILD = '2026-12-19.1';
   const SCOPES = 'user-read-currently-playing user-read-playback-state user-modify-playback-state';
   const REDIRECT = location.origin + location.pathname;
   const $ = id => document.getElementById(id);
@@ -1006,20 +1006,22 @@
     } catch (e) { /* keep the previous colours if the cover can't be read */ }
   }
 
-  // Timing fine-tune for the player in use (e.g. the car), remembered for every song.
-  const devTrim = JSON.parse(store.get('devtrim') || '{}');
-  const trimNow = () => (device && devTrim[device.id]) || 0;
+  // Timing fine-tune for each song on its own (lyric files differ song to song), remembered per song.
+  store.del('devtrim'); // the old one-setting-for-every-song fine-tune
+  const songTrim = JSON.parse(store.get('songtrim') || '{}');
+  const trimNow = () => (state.trackId && songTrim[state.trackId]) || 0;
   // Tapping a line: if it's close to what's playing, that line is "being sung now", so nudge the
-  // timing for this player; further away, jump the song there.
+  // timing for this song only; further away, jump the song there.
   function tapLine(t) {
     const p = posNow() + offset + trimNow() + LEAD;
     const shift = Math.ceil(t - p) + 20; // just past the line's start, so it lights straight away
-    if (Math.abs(shift) > 6000 || !device) return seekTo(t);
+    if (Math.abs(shift) > 6000 || !state.trackId) return seekTo(t);
     const trim = Math.max(-8000, Math.min(8000, trimNow() + shift));
-    devTrim[device.id] = trim; store.set('devtrim', JSON.stringify(devTrim));
+    if (trim) songTrim[state.trackId] = trim; else delete songTrim[state.trackId];
+    store.set('songtrim', JSON.stringify(songTrim));
     activeIdx = -2; follow = true;
-    toast(trim ? 'Timing for this player set ' + (trim > 0 ? '+' : '−') + (Math.abs(trim) / 1000).toFixed(1) + ' s · tap the line being sung to fine-tune'
-      : 'Timing for this player back to normal');
+    toast(trim ? 'Timing for this song set ' + (trim > 0 ? '+' : '−') + (Math.abs(trim) / 1000).toFixed(1) + ' s · tap the line being sung to fine-tune'
+      : 'Timing for this song back to normal');
   }
   async function seekTo(ms) {
     state.progress = Math.max(0, ms - offset); state.at = performance.now(); follow = true;
